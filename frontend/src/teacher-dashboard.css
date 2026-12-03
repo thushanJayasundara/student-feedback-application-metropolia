@@ -148,6 +148,26 @@
 
 .radio-label input { width: auto; margin: 0; }
 
+.assignment-create-form .checkbox-label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: fit-content;
+  max-width: 100%;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.assignment-create-form .checkbox-label input {
+  display: inline-block;
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--primary);
+}
+
 .student-picker {
   display: grid;
   gap: 8px;

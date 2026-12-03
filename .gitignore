@@ -1,8 +1,10 @@
 .DS_Store
 .idea/
 backend/venv/
-backend/__pycache__/
-*.pyc
 backend/.env
-backend/.env.*
-backend/uploads/
+frontend/node_modules/
+frontend/dist/
+frontend/.env
+__pycache__/
+*.pyc
+

@@ -43,7 +43,7 @@ bearer = HTTPBearer()
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -119,7 +119,7 @@ class AssignmentRequest(BaseModel):
 
 class ReviewRequest(BaseModel):
     teacher_feedback: str = Field(default="", max_length=5_000)
-    feedback_status: str = Field(pattern="^(PENDING_REVIEW|REVIEWED|DELETED)$")
+    teacher_score: float = Field(ge=0, le=100)
 
 
 def hash_password(password: str, salt: bytes | None = None) -> str:
@@ -400,7 +400,42 @@ async def assignment_document(data: AssignmentRequest, user: dict) -> dict:
     return {**payload, "class_id": class_record["_id"], "teacher_id": user["_id"], "created_at": datetime.now(timezone.utc)}
 
 
-async def assignment_form(request: Request, user: dict) -> tuple[AssignmentRequest, UploadFile | None]:
+def extract_assignment_question(contents: bytes, content_type: str, filename: str) -> str:
+    parts = []
+    if content_type.startswith("image/"):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            image_path = Path(temp_dir) / filename
+            image_path.write_bytes(contents)
+            results = get_ocr_engine().predict(str(image_path))
+            for result in results:
+                parts.extend(result.json.get("res", {}).get("rec_texts", []))
+    elif content_type == "application/pdf":
+        if not PdfReader:
+            raise HTTPException(status_code=503, detail="PDF question extraction is unavailable")
+        reader = PdfReader(io.BytesIO(contents))
+        if len(reader.pages) > 30:
+            raise HTTPException(status_code=413, detail="Assignment PDFs must contain 30 pages or fewer")
+        with pdfium.PdfDocument(contents) as pdf_document:
+            for page_index, page in enumerate(reader.pages):
+                page_text = page.extract_text() or ""
+                if page_text.strip():
+                    parts.append(page_text)
+                    continue
+                rendered_page = pdf_document[page_index].render(scale=2).to_pil()
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    page_path = Path(temp_dir) / f"page-{page_index}.png"
+                    rendered_page.save(page_path, format="PNG")
+                    results = get_ocr_engine().predict(str(page_path))
+                    for result in results:
+                        parts.extend(result.json.get("res", {}).get("rec_texts", []))
+    return "\n".join(part for part in parts if part).strip()
+
+
+async def assignment_form(
+    request: Request,
+    user: dict,
+    existing_assignment: dict | None = None,
+) -> tuple[AssignmentRequest, UploadFile | None]:
     form = await request.form()
     selected_ids = form.get("assigned_student_ids", "[]")
     try:
@@ -422,8 +457,8 @@ async def assignment_form(request: Request, user: dict) -> tuple[AssignmentReque
     assignment_file = form.get("assignment_file")
     if assignment_file and not isinstance(assignment_file, FormUploadFile):
         assignment_file = None
-    if not data.assignment_content and not data.instructions and not assignment_file:
-        raise HTTPException(status_code=422, detail="Add assignment content or upload a file")
+    if not data.assignment_content and not assignment_file and not (existing_assignment or {}).get("assignment_file"):
+        raise HTTPException(status_code=422, detail="Add assignment questions or upload a question file")
     document = await assignment_document(data, user)
     if assignment_file:
         if assignment_file.content_type not in {"application/pdf"} and not (assignment_file.content_type or "").startswith("image/"):
@@ -438,6 +473,14 @@ async def assignment_form(request: Request, user: dict) -> tuple[AssignmentReque
             "content_type": assignment_file.content_type,
             "data": Binary(contents),
         }
+        question_text = extract_assignment_question(
+            contents,
+            assignment_file.content_type,
+            Path(assignment_file.filename or "assignment").name,
+        )
+        if not question_text:
+            raise HTTPException(status_code=422, detail="Could not read question text from the assignment file")
+        document["question_text"] = question_text
     return data, document
 
 
@@ -820,6 +863,7 @@ async def assignment_view(item: dict, submission: dict | None = None, teacher_na
         subject_name = subject["name"] if subject else "Uncategorised"
     view = {
         "id": str(item["_id"]), "title": item["title"], "instructions": item.get("instructions", ""), "assignment_content": item.get("assignment_content", ""),
+        "question_text": item.get("question_text", ""),
         "subject_id": str(item["subject_id"]) if item.get("subject_id") else None, "subject": subject_name, "grade": item["grade"], "class_section": item["class_section"],
         "teacher_name": teacher_name, "due_date": item["due_date"], "published": item.get("published", True), "created_at": iso(item.get("created_at")),
         "assignment_scope": item.get("assignment_scope", "entire_class"),
@@ -833,7 +877,14 @@ async def assignment_view(item: dict, submission: dict | None = None, teacher_na
     return view
 
 
+def teacher_confirmed_score(item: dict):
+    score = item.get("teacher_score")
+    return score if score is not None else item.get("ai_score")
+
+
 def submission_view(item: dict) -> dict:
+    reviewed = item.get("feedback_status") == "REVIEWED"
+    confirmed_score = teacher_confirmed_score(item)
     uploaded_files = item.get("uploaded_files")
     if uploaded_files is None and item.get("uploaded_file"):
         uploaded_files = [{
@@ -844,8 +895,13 @@ def submission_view(item: dict) -> dict:
     return {
         "id": str(item["_id"]), "assignment_id": str(item["assignment_id"]), "student_id": str(item["student_id"]),
         "uploaded_file": item.get("uploaded_file"), "filename": item.get("filename"), "submitted_at": iso(item.get("submitted_at")),
-        "status": item.get("status", "SUBMITTED"), "ocr_text": item.get("ocr_text", ""), "ai_score": item.get("ai_score"),
-        "ai_feedback": item.get("ai_feedback", ""), "teacher_feedback": item.get("teacher_feedback", ""),
+        "status": "TEACHER_APPROVED" if reviewed else "AI_GRADED_PENDING_REVIEW" if item.get("feedback_status") == "PENDING_REVIEW" else item.get("status", "SUBMITTED"),
+        "ocr_text": item.get("ocr_text", ""), "ai_score": item.get("ai_score"),
+        "ai_feedback": item.get("ai_feedback", ""),
+        "teacher_feedback": item.get("teacher_feedback", "") if reviewed else "",
+        "teacher_score": item.get("teacher_score") if reviewed else None,
+        "score": confirmed_score if reviewed else item.get("ai_score"),
+        "feedback": item.get("teacher_feedback", "") if reviewed else item.get("ai_feedback", ""),
         "submission_text": item.get("submission_text", ""),
         "submission_method": item.get("submission_method", "upload" if uploaded_files else "typed"),
         "uploaded_files": [
@@ -892,7 +948,12 @@ async def student_dashboard(user: dict = Depends(current_user)):
         summary["total"] += 1
         if item["_id"] in submitted_ids:
             summary["completed"] += 1
-    scores = [item.get("ai_score") for item in student_submissions if isinstance(item.get("ai_score"), (int, float))]
+    scores = [
+        teacher_confirmed_score(item)
+        for item in student_submissions
+        if item.get("feedback_status") == "REVIEWED"
+        and isinstance(teacher_confirmed_score(item), (int, float))
+    ]
     recent = sorted(student_submissions, key=lambda item: item.get("submitted_at") or datetime.min.replace(tzinfo=timezone.utc), reverse=True)[:3]
     completed = len(submitted_ids)
     return {"stats": {"total_assignments": total, "pending_assignments": max(total - completed, 0), "completed_assignments": completed, "average_score": round(sum(scores) / len(scores)) if scores else 0}, "subjects": list(by_subject.values()), "recent_feedback": [submission_view(item) for item in recent]}
@@ -922,7 +983,7 @@ async def student_submissions(user: dict = Depends(current_user)):
         submission = submission_view(item)
         if assignment:
             assignment_view_data = await assignment_view(assignment)
-            submission["assignment"] = {"title": assignment_view_data["title"], "subject": assignment_view_data["subject"], "instructions": assignment_view_data["instructions"], "assignment_content": assignment_view_data["assignment_content"]}
+            submission["assignment"] = {"title": assignment_view_data["title"], "subject": assignment_view_data["subject"], "instructions": assignment_view_data["instructions"], "assignment_content": assignment_view_data["assignment_content"], "question_text": assignment_view_data["question_text"]}
         else:
             submission["assignment"] = None
         if item.get("feedback_status") != "REVIEWED":
@@ -959,15 +1020,21 @@ async def student_submit(
     assignment = await assignments.find_one(query)
     if not assignment:
         raise HTTPException(status_code=404, detail="Assignment not found for your class")
+    existing = await submissions.find_one({"assignment_id": assignment["_id"], "student_id": user["_id"]})
+    if existing and existing.get("feedback_status") == "REVIEWED":
+        raise HTTPException(status_code=409, detail="This submission has been teacher approved and can no longer be changed")
     submitted_files = ([file] if file else []) + files
     if len(submitted_files) > 10:
         raise HTTPException(status_code=413, detail="You can submit up to 10 files at a time")
     answer_text = answer_text.strip()
     if not answer_text and not submitted_files:
         raise HTTPException(status_code=422, detail="Type an answer or upload at least one image or PDF")
-    assignment_content = assignment.get("assignment_content", "") or assignment.get("instructions", "")
+    assignment_question = "\n\n".join(
+        part for part in (assignment.get("assignment_content", ""), assignment.get("question_text", "")) if part
+    )
+    if not assignment_question:
+        assignment_question = assignment.get("instructions", "")
     ocr_parts = []
-    image_grading_input = None
     stored_files = []
     for uploaded_file in submitted_files:
         content_type = uploaded_file.content_type or ""
@@ -988,8 +1055,6 @@ async def student_submit(
                 results = get_ocr_engine().predict(str(image_path))
                 for result in results:
                     ocr_parts.extend(result.json.get("res", {}).get("rec_texts", []))
-            if len(submitted_files) == 1 and not answer_text:
-                image_grading_input = (contents, content_type)
         elif PdfReader:
             reader = PdfReader(io.BytesIO(contents))
             if len(reader.pages) > 30:
@@ -1009,16 +1074,19 @@ async def student_submit(
                             ocr_parts.extend(result.json.get("res", {}).get("rec_texts", []))
     ocr_text = "\n".join(part for part in ocr_parts if part).strip()
     feedback_text = "\n\n".join(part for part in (answer_text, ocr_text) if part)
-    if image_grading_input:
-        grading = await grade_image(image_grading_input[0], image_grading_input[1], assignment_content)
-        score = grading.get("score", 100 if grading.get("is_correct") else 0)
-        feedback = grading.get("feedback", "")
+    if not assignment_question:
+        raise HTTPException(status_code=422, detail="This assignment has no readable teacher-provided question")
+    if feedback_text:
+        grading = await grade_text(feedback_text, assignment_question)
     else:
-        grading = await grade_text(feedback_text, assignment_content)
-        score, feedback = grading["score"], grading["feedback"]
+        grading = {
+            "questions": [],
+            "score": 0,
+            "feedback": "No readable answer text could be extracted. Your teacher can review the uploaded work.",
+        }
+    score, feedback = grading["score"], grading["feedback"]
     for uploaded_file in stored_files:
         (UPLOAD_DIR / uploaded_file["stored_name"]).write_bytes(uploaded_file["data"])
-    existing = await submissions.find_one({"assignment_id": assignment["_id"], "student_id": user["_id"]})
     file_records = [
         {"path": f"/files/{uploaded_file['stored_name']}", "filename": uploaded_file["filename"], "content_type": uploaded_file["content_type"]}
         for uploaded_file in stored_files
@@ -1029,8 +1097,9 @@ async def student_submit(
         "uploaded_files": file_records,
         "filename": ", ".join(item["filename"] for item in file_records) or "Typed answer",
         "submission_text": answer_text, "submission_method": "typed_and_upload" if answer_text and file_records else "typed" if answer_text else "upload",
-        "submitted_at": datetime.now(timezone.utc), "status": "SUBMITTED", "ocr_text": ocr_text,
-        "ai_score": score, "ai_feedback": feedback, "grading": grading, "teacher_feedback": "", "feedback_status": "PENDING_REVIEW",
+        "submitted_at": datetime.now(timezone.utc), "status": "AI_GRADED_PENDING_REVIEW", "ocr_text": ocr_text,
+        "ai_score": score, "ai_feedback": feedback, "grading": grading, "teacher_feedback": "",
+        "teacher_score": None, "feedback_status": "PENDING_REVIEW",
     }
     if existing:
         await submissions.replace_one({"_id": existing["_id"]}, document)
@@ -1238,7 +1307,7 @@ async def create_assignment(request: Request, user: dict = Depends(current_user)
 @app.patch("/api/teacher/assignments/{assignment_id}")
 async def update_assignment(assignment_id: str, request: Request, user: dict = Depends(current_user)):
     item = await teacher_assignment(assignment_id, user)
-    _, document = await assignment_form(request, user)
+    _, document = await assignment_form(request, user, existing_assignment=item)
     fields = {key: value for key, value in document.items() if key not in {"teacher_id", "created_at"}}
     await assignments.update_one({"_id": item["_id"]}, {"$set": fields})
     item.update(fields)
@@ -1275,8 +1344,16 @@ async def review_submission(submission_id: str, data: ReviewRequest, user: dict 
     assignment = await teacher_assignment(str(item["assignment_id"]), user)
     if not await assignment_student_allowed(assignment, item["student_id"], user):
         raise HTTPException(status_code=404, detail="Submission not found")
-    await submissions.update_one({"_id": item["_id"]}, {"$set": {"teacher_feedback": data.teacher_feedback, "feedback_status": data.feedback_status, "status": "REVIEWED" if data.feedback_status == "REVIEWED" else "SUBMITTED"}})
-    item.update({"teacher_feedback": data.teacher_feedback, "feedback_status": data.feedback_status, "status": "REVIEWED" if data.feedback_status == "REVIEWED" else "SUBMITTED"})
+    reviewed_at = datetime.now(timezone.utc)
+    review_fields = {
+        "teacher_feedback": data.teacher_feedback,
+        "teacher_score": data.teacher_score,
+        "feedback_status": "REVIEWED",
+        "status": "TEACHER_APPROVED",
+        "teacher_reviewed_at": reviewed_at,
+    }
+    await submissions.update_one({"_id": item["_id"]}, {"$set": review_fields})
+    item.update(review_fields)
     return submission_view(item)
 
 
@@ -1302,8 +1379,13 @@ async def teacher_classroom_dashboard(user: dict = Depends(current_user)):
             continue
         assignment_submissions = await submissions.find(
             {"assignment_id": assignment["_id"], "student_id": {"$in": student_ids}},
-            {"ai_score": 1},
+            {"ai_score": 1, "teacher_score": 1, "feedback_status": 1},
         ).to_list(length=None)
         submitted += len(assignment_submissions)
-        scores.extend(item["ai_score"] for item in assignment_submissions if isinstance(item.get("ai_score"), (int, float)))
+        scores.extend(
+            teacher_confirmed_score(item)
+            for item in assignment_submissions
+            if item.get("feedback_status") == "REVIEWED"
+            and isinstance(teacher_confirmed_score(item), (int, float))
+        )
     return {"stats": {"students": students, "assignments": total_assignments, "submitted": submitted, "not_submitted": max(eligible_count - submitted, 0), "average_score": round(sum(scores) / len(scores)) if scores else 0}}
